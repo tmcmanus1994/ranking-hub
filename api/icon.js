@@ -1,9 +1,14 @@
 import { crc32, deflateSync } from 'node:zlib';
 
-// Home screen icon: three slanted bars, one per list, drawn at 512 x 512.
-const S = 512;
-const BARS = [[88, 236, [255, 255, 255]], [206, 120, [255, 255, 255]], [324, 300, [255, 255, 255]]];
-const BG = [196, 18, 47];
+// Home screen icon: three rounded bars on a soft gradient, drawn at 512 x 512.
+const S = 512, W = 76, FLOOR = 384;
+const BARS = [[104, 236], [218, 132], [332, 292]];
+const mix = (a, b, t) => Math.round(a + (b - a) * t);
+const inBar = (x, y) => BARS.some(([left, top]) => {
+  if (x < left || x >= left + W || y < top || y >= FLOOR) return false;
+  const r = 22, dx = Math.max(left + r - x, x - (left + W - r), 0), dy = Math.max(top + r - y, y - (FLOOR - r), 0);
+  return dx * dx + dy * dy <= r * r;
+});
 
 function chunk(type, data) {
   const body = Buffer.concat([Buffer.from(type), data]);
@@ -18,9 +23,8 @@ export function GET() {
   const raw = Buffer.alloc(S * (S * 3 + 1));
   for (let y = 0; y < S; y++) {
     for (let x = 0; x < S; x++) {
-      const sx = x - (400 - y) * 0.16;
-      const bar = BARS.find(([left, top]) => y >= top && y < 400 && sx >= left - 16 && sx < left + 78);
-      raw.set(bar ? bar[2] : BG, y * (S * 3 + 1) + 1 + x * 3);
+      const t = (x + y) / (2 * S);
+      raw.set(inBar(x, y) ? [255, 255, 255] : [mix(74, 24, t), mix(80, 26, t), mix(98, 34, t)], y * (S * 3 + 1) + 1 + x * 3);
     }
   }
   const head = Buffer.alloc(13);
