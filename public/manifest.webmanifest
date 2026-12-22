@@ -1,0 +1,9 @@
+{
+  "name": "Ranking Hub",
+  "short_name": "Rankings",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#c4122f",
+  "theme_color": "#c4122f",
+  "icons": [{ "src": "/api/icon", "sizes": "512x512", "type": "image/png" }]
+}
