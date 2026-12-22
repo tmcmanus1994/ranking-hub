@@ -117,11 +117,17 @@ const values = (prop) => {
 };
 const grade = (row) => Number.parseInt(row.properties.Rating?.select?.name, 10) || null;
 
+/* Posters are the page icons in Notion. Notion-hosted files get a fresh link on every read. */
+function posterOf(icon) {
+  const url = icon?.external?.url || icon?.file?.url || '';
+  return /^https:\/\//.test(url) ? url.replace(/scale-to-width-down\/\d+/, 'scale-to-width-down/400') : null;
+}
+
 function toItem(cfg, page, ratings) {
   const p = page.properties;
   const raw = p.Status?.select?.name || p.Status?.status?.name;
   return {
-    id: page.id, name: text(p[cfg.name]), status: cfg.read[raw] || null, ratings,
+    id: page.id, name: text(p[cfg.name]), status: cfg.read[raw] || null, ratings, poster: posterOf(page.icon),
     facets: Object.fromEntries(cfg.facets.map((f) => [f, values(p[f])])),
   };
 }
@@ -196,14 +202,17 @@ async function save(cfg, { id, status, ratings = {} }) {
   return { ok: true };
 }
 
-async function add(cfg, { name, status, series }) {
+async function add(cfg, { name, status, series, poster }) {
   const clean = String(name || '').trim().slice(0, 200);
   if (!clean) throw new HubError(400, 'Enter a title.');
   checkStatus(cfg, status);
+  const image = String(poster || '').trim();
+  if (image && (!URL.canParse(image) || new URL(image).protocol !== 'https:' || image.length > 2000)) throw new HubError(400, 'The poster link needs to start with https://');
   const [titleSchema, scoreSchema] = await schemas(cfg);
   const known = (titleSchema.Series?.select?.options || []).some((o) => o.name === series);
   const page = await notion('/pages', 'POST', {
     parent: { type: 'data_source_id', data_source_id: cfg.titles },
+    ...(image ? { icon: { type: 'external', external: { url: image } } } : {}),
     properties: {
       [cfg.name]: { title: [{ text: { content: clean } }] },
       ...statusProp(cfg, status || 'want'),
