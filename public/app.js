@@ -18,7 +18,7 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage is optional */ } },
 };
 const state = { list: store.get('hub:list') in NAMES ? store.get('hub:list') : 'marvel', status: '', facet: '', search: '', view: store.get('hub:view') || 'list', data: {}, error: {} };
-for (const l in NAMES) state.data[l] = store.get(`hub:${l}`);
+for (const l in NAMES) state.data[l] = store.get(`hub2:${l}`);
 
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -90,7 +90,7 @@ function refresh(list) {
   return pending[list] ||= api(null, list).then((data) => {
     state.data[list] = data;
     delete state.error[list];
-    store.set(`hub:${list}`, data);
+    store.set(`hub2:${list}`, data);
   }).catch((e) => { state.error[list] = e; }).finally(() => { delete pending[list]; if (state.list === list) renderRows(); });
 }
 
@@ -116,7 +116,7 @@ function render() {
   rowsEl = h('div', { class: 'body' }); headEl = h('div');
   const panel = h('div', { class: 'filters', id: 'filters', hidden: true },
     segment({ '': 'All', ...STATUS }, state.status, (v) => { state.status = v; renderRows(); }),
-    h('select', { class: 'field', id: 'facet', 'aria-label': 'Filter by type, genre or console', onchange: (e) => { state.facet = e.target.value; renderRows(); } }));
+    h('select', { class: 'field', id: 'facet', 'aria-label': 'Filter by details', onchange: (e) => { state.facet = e.target.value; renderRows(); } }));
   const toggle = h('button', { class: 'round', id: 'filter-btn', 'aria-label': 'Filter', 'aria-expanded': 'false', 'aria-controls': 'filters', onclick: () => { panel.hidden = !panel.hidden; toggle.setAttribute('aria-expanded', String(!panel.hidden)); } }, icon(ICONS.filter));
   const view = h('button', { class: 'round', id: 'view-btn', onclick: () => { state.view = state.view === 'wall' ? 'list' : 'wall'; store.set('hub:view', state.view); drawView(); renderRows(); } });
   const drawView = () => { const next = state.view === 'wall' ? 'list' : 'wall'; view.replaceChildren(icon(ICONS[next])); view.setAttribute('aria-label', next === 'wall' ? 'Show as posters' : 'Show as list'); };
@@ -149,8 +149,9 @@ function meta(i) {
 function fillFacets(items) {
   const groups = {};
   for (const i of items) for (const f in i.facets) for (const v of i.facets[f]) (groups[f] ||= new Set()).add(v);
+  const labels = Object.fromEntries(state.data[state.list].fields.map((x) => [x.key, x.label]));
   $('facet').replaceChildren(h('option', { value: '' }, 'Everything'), ...Object.entries(groups).map(([f, set]) =>
-    h('optgroup', { label: f }, [...set].sort().map((v) => h('option', { value: `${f}|${v}`, selected: state.facet === `${f}|${v}` }, v)))));
+    h('optgroup', { label: labels[f] || f }, [...set].sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).map((v) => h('option', { value: `${f}|${v}`, selected: state.facet === `${f}|${v}` }, v)))));
 }
 
 function renderRows() {
@@ -200,7 +201,7 @@ function openSheet(el) { locked = false; sheet.replaceChildren(el); if (!sheet.o
 const closeSheet = () => sheet.close();
 let toastTimer, toastAt = 0;
 function say(message) { toastAt = Date.now(); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2600); }
-function persist(list) { store.set(`hub:${list}`, state.data[list]); if (list === state.list) renderRows(); }
+function persist(list) { store.set(`hub2:${list}`, state.data[list]); if (list === state.list) renderRows(); }
 
 function reveal(id) {
   const el = document.querySelector(`[data-id="${id}"]`);
@@ -209,22 +210,84 @@ function reveal(id) {
   el.classList.add('moved'); setTimeout(() => el.classList.remove('moved'), 1600);
 }
 
+/* Every Notion detail for a list, as editable rows. `draft` is changed in place. */
+function detailCard(list, draft, onchange) {
+  const NEW = '+new';
+  const set = (key, value) => { draft[key] = value; onchange(); };
+  const newOption = (label, done) => {
+    let closed = false;
+    const finish = () => { if (closed) return; closed = true; done(input.value.trim().replaceAll(',', '')); };
+    const input = h('input', { class: 'inline', 'aria-label': `New ${label.toLowerCase()}`, placeholder: `New ${label.toLowerCase()}`, maxlength: 100, autocomplete: 'off', onblur: finish,
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); finish(); } } });
+    return input;
+  };
+  const build = {
+    select({ key, label, options }, id) {
+      const slot = h('div', { class: 'slot' });
+      const draw = () => slot.replaceChildren(h('select', { id, class: 'inline', onchange: (e) => {
+        if (e.target.value !== NEW) return set(key, e.target.value);
+        const input = newOption(label, (v) => { if (v) { if (!options.includes(v)) options.push(v); set(key, v); } draw(); });
+        slot.replaceChildren(input); input.focus();
+      } }, h('option', { value: '' }, 'None'), [...new Set([...options, draft[key]])].filter(Boolean).map((o) => h('option', { value: o, selected: o === draft[key] }, o)), h('option', { value: NEW }, 'Add new')));
+      draw();
+      return slot;
+    },
+    multi_select({ key, label, options }) {
+      const box = h('div', { class: 'chips', role: 'group', 'aria-label': label });
+      const draw = () => box.replaceChildren(...[...new Set([...options, ...draft[key]])].map((o) => {
+        const on = draft[key].includes(o);
+        return h('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), onclick: () => { set(key, on ? draft[key].filter((x) => x !== o) : [...draft[key], o]); draw(); } }, o);
+      }), h('button', { type: 'button', class: 'chip new', onclick: (e) => {
+        const input = newOption(label, (v) => { if (v) { if (!options.includes(v)) options.push(v); if (!draft[key].includes(v)) set(key, [...draft[key], v]); } draw(); });
+        e.currentTarget.replaceWith(input); input.focus();
+      } }, 'Add new'));
+      draw();
+      return box;
+    },
+    number: ({ key }, id) => { const el = h('input', { id, class: 'inline', type: 'number', inputmode: 'numeric', placeholder: 'None', oninput: (e) => set(key, e.target.value === '' ? '' : Number(e.target.value)) }); el.value = draft[key]; return el; },
+    date: ({ key }, id) => { const el = h('input', { id, class: 'inline', type: 'date', onchange: (e) => set(key, e.target.value) }); el.value = draft[key]; return el; },
+    rich_text: ({ key }, id) => { const el = h('textarea', { id, rows: 3, placeholder: 'None', oninput: (e) => set(key, e.target.value) }); el.value = draft[key]; return el; },
+  };
+  return h('div', { class: 'card details' }, state.data[list].fields.map((f) => {
+    const id = `d-${f.key.replace(/\W/g, '')}`, tall = f.type === 'multi_select' || f.type === 'rich_text';
+    return h('div', { class: `detail${tall ? ' tall' : ''}` }, f.type === 'multi_select' ? h('span', { class: 'label' }, f.label) : h('label', { for: id }, f.label), build[f.type](f, id));
+  }));
+}
+const blankDetails = (list) => Object.fromEntries(state.data[list].fields.map((f) => [f.key, f.type === 'multi_select' ? [] : '']));
+const changed = (now, before) => Object.fromEntries(Object.entries(now).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(before[k])));
+
 function openGrade(id) {
   const { list } = state, { weights, words, items } = state.data[list];
   const item = items.find((i) => i.id === id);
   const draft = { ...item.ratings }, startStatus = statusOf({ ...item, ...scoreOf(item.ratings, weights) });
-  let status = startStatus, busy = false;
+  const details = { ...blankDetails(list), ...structuredClone(item.details) }, startDetails = structuredClone(details);
+  let status = startStatus, busy = false, active = null;
+  const name = h('input', { class: 'inline', id: 'd-name', maxlength: 200, autocomplete: 'off', oninput: () => update() });
+  const art = h('input', { class: 'inline', id: 'd-poster', type: 'url', inputmode: 'url', placeholder: 'Paste a new link', autocomplete: 'off', oninput: () => update() });
+  name.value = item.name;
   const total = h('span', { class: 'num' }), place = h('p', { class: 'place', 'aria-live': 'polite' }), close = h('button', { class: 'link', type: 'button', onclick: closeSheet });
   const error = h('p', { class: 'error', role: 'alert' }), saveBtn = h('button', { class: 'btn', type: 'button', onclick: save }, 'Save');
-  const changes = () => Object.fromEntries(Object.entries(draft).filter(([c, v]) => item.ratings[c] !== v));
+  const changes = () => changed(draft, item.ratings);
+  const edits = () => {
+    const d = changed(details, startDetails), n = name.value.trim();
+    return { ...(Object.keys(d).length ? { details: d } : {}), ...(n && n !== item.name ? { name: n } : {}), ...(art.value.trim() ? { poster: art.value.trim() } : {}) };
+  };
   const update = () => {
-    locked = busy || status !== startStatus || Object.keys(changes()).length > 0;
+    locked = busy || status !== startStatus || Object.keys(changes()).length > 0 || Object.keys(edits()).length > 0;
     total.textContent = show(scoreOf(draft, weights).total);
     place.textContent = standing(list, id, draft);
     close.textContent = locked ? 'Discard' : 'Close';
     close.disabled = busy;
     saveBtn.disabled = busy || !locked;
     saveBtn.textContent = busy ? 'Saving to Notion' : 'Save';
+  };
+  // One category at a time: hold or tap to pick it, then its slider moves. The rest stay locked and dim.
+  const cats = h('div', { class: 'card cats' }), hint = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const activate = (c) => {
+    active = c;
+    cats.classList.toggle('focus', c !== null);
+    for (const el of cats.children) el.classList.toggle('active', el.dataset.cat === c);
+    hint.textContent = c === null ? 'Hold a category to grade it' : 'Slide, or tap a number';
   };
   const category = (c) => {
     const word = h('span'), scale = h('div', { class: 'scale' });
@@ -234,40 +297,60 @@ function openGrade(id) {
       scale.querySelectorAll('button').forEach((b, n) => { b.classList.toggle('on', n + 1 <= (draft[c] || 0)); b.setAttribute('aria-pressed', String(n + 1 === draft[c])); });
     };
     const set = (n) => { if (busy || draft[c] === n) return; draft[c] = n; draw(); update(); };
-    for (let n = 1; n <= 10; n++) scale.append(h('button', { type: 'button', 'aria-label': `${n}, ${words[n] || ''}`, onclick: () => set(n) }, n));
-    // Tap a number, or slide along the strip. Vertical swipes still scroll the page.
-    const slide = (e) => { if (!e.buttons) return; const r = scale.getBoundingClientRect(); set(Math.min(10, Math.max(1, Math.ceil(((e.clientX - r.left) / r.width) * 10)))); };
+    for (let n = 1; n <= 10; n++) scale.append(h('button', { type: 'button', 'aria-label': `${n}, ${words[n] || ''}`, onclick: (e) => { if (e.detail === 0) { activate(c); set(n); } } }, n)); // detail 0 is the keyboard
+    const at = (x) => { const r = scale.getBoundingClientRect(); return Math.min(10, Math.max(1, Math.ceil(((x - r.left) / r.width) * 10))); };
+    let hold = 0, sliding = false, from = null;
+    const stop = () => { clearTimeout(hold); sliding = false; from = null; };
+    const grab = (e) => { sliding = true; try { scale.setPointerCapture(e.pointerId); } catch { /* the finger already left */ } };
     scale.append(h('i', { class: 'track' }));
-    scale.addEventListener('pointermove', slide);
     draw();
-    return h('fieldset', { class: 'cat' }, h('legend', {}, h('span', {}, c, h('small', {}, `×${weights[c]}`)), word), scale);
+    return h('fieldset', {
+      class: 'cat', 'data-cat': c,
+      onpointerdown: (e) => {
+        if (busy || !e.isPrimary || e.button) return;
+        const onScale = scale.contains(e.target);
+        if (active === c) { if (onScale) { grab(e); set(at(e.clientX)); } return; }
+        from = [e.clientX, e.clientY];
+        hold = setTimeout(() => { activate(c); if (onScale) grab(e); }, 300);
+      },
+      onpointermove: (e) => {
+        if (from && Math.hypot(e.clientX - from[0], e.clientY - from[1]) > 8) { from = null; if (!sliding) clearTimeout(hold); }
+        if (sliding && !from) set(at(e.clientX));
+      },
+      onpointerup: stop, onpointercancel: stop,
+      onclick: () => { if (!busy && active !== c) activate(c); },
+      oncontextmenu: (e) => e.preventDefault(),
+      ontouchmove: (e) => { if (sliding && e.cancelable) e.preventDefault(); },
+    }, h('legend', {}, h('span', {}, c, h('small', {}, `×${weights[c]}`)), word), scale);
   };
   async function save() {
     const ratings = changes(), newStatus = status !== startStatus ? status : null;
-    busy = true; error.textContent = ''; update();
+    if (!name.value.trim()) { error.textContent = 'Enter a title.'; return; }
+    activate(null); busy = true; error.textContent = ''; update();
     try {
-      await api({ action: 'save', list, id, ratings, status: newStatus });
+      const { item: saved } = await api({ action: 'save', list, id, ratings, status: newStatus, ...edits() });
       const live = state.data[list].items.find((i) => i.id === id) || item;
-      Object.assign(live.ratings, ratings);
-      if (newStatus) live.status = newStatus;
+      Object.assign(live, saved, { ratings: { ...live.ratings, ...ratings } });
       persist(list); closeSheet(); reveal(id); say(standing(list, id, live.ratings).startsWith('#') ? `Saved. Now ${standing(list, id, live.ratings).split(',')[0]}` : 'Saved to Notion');
     } catch (e) { busy = false; error.textContent = e.message; update(); }
   }
-  openSheet(h('div', { class: 'panel' },
-    h('div', { class: 'bar' }, close),
+  cats.append(...Object.keys(weights).sort((a, b) => weights[b] - weights[a]).map(category));
+  const more = h('h3', { id: 'details' }, 'Details');
+  openSheet(h('div', { class: 'panel', onclick: (e) => { if (active !== null && !e.target.closest('.cat')) activate(null); } },
+    h('div', { class: 'bar' }, close, h('button', { class: 'link', type: 'button', onclick: () => more.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }) }, 'Details')),
     h('div', { class: 'head' }, poster(item, true), h('div', {}, h('h2', { class: item.name.length > 26 && 'long' }, item.name), place), total),
     segment(STATUS, status, (v) => { status = v; update(); }),
-    h('div', { class: 'card cats' }, Object.keys(weights).sort((a, b) => weights[b] - weights[a]).map(category)),
+    hint, cats, more, detailCard(list, details, () => update()),
+    h('div', { class: 'card details' }, h('div', { class: 'detail' }, h('label', { for: 'd-name' }, 'Title'), name), h('div', { class: 'detail' }, h('label', { for: 'd-poster' }, 'Poster'), art)),
     error, h('div', { class: 'foot' }, saveBtn)));
-  update();
+  activate(null); update();
 }
 
 function openAdd() {
-  const { list } = state, { series, items } = state.data[list];
+  const { list } = state, { items } = state.data[list], details = blankDetails(list);
   let status = 'want', busy = false;
   const name = h('input', { class: 'field', id: 'new-name', required: true, maxlength: 200, autocomplete: 'off' });
-  const pick = list === 'games' && h('select', { class: 'field', id: 'new-series' }, h('option', { value: '' }, 'None'), [...series].sort().map((s) => h('option', { value: s }, s)));
-  const art = h('input', { class: 'field', id: 'new-poster', type: 'url', inputmode: 'url', placeholder: 'https://', autocomplete: 'off' });
+  const art = h('input', { class: 'inline', id: 'new-poster', type: 'url', inputmode: 'url', placeholder: 'Paste an image link', autocomplete: 'off' });
   const error = h('p', { class: 'error', role: 'alert' }), btn = h('button', { class: 'btn' }, 'Add to Notion');
   const close = h('button', { class: 'link', type: 'button', onclick: closeSheet }, 'Close');
   const submit = async (e) => {
@@ -277,7 +360,7 @@ function openAdd() {
     if (items.some((i) => i.name.toLowerCase() === title.toLowerCase())) { error.textContent = `${title} is already on this list.`; return; }
     busy = locked = btn.disabled = close.disabled = true; btn.textContent = 'Adding to Notion'; error.textContent = '';
     try {
-      const { item } = await api({ action: 'add', list, name: title, status, series: pick ? pick.value : '', poster: art.value.trim() });
+      const { item } = await api({ action: 'add', list, name: title, status, details: changed(details, blankDetails(list)), poster: art.value.trim() });
       state.data[list].items.push(item);
       persist(list); openGrade(item.id); say('Added to Notion');
     } catch (err) { busy = locked = btn.disabled = close.disabled = false; btn.textContent = 'Add to Notion'; error.textContent = err.message; }
@@ -286,7 +369,8 @@ function openAdd() {
     h('form', { onsubmit: submit }, h('h2', {}, `Add to ${NAMES[list]}`),
       h('label', { for: 'new-name' }, 'Title'), name,
       h('label', {}, 'Status'), segment(STATUS, status, (v) => { status = v; }),
-      pick && h('label', { for: 'new-series' }, 'Series'), pick || '', h('label', { for: 'new-poster' }, 'Poster image link (optional)'), art, error, btn)));
+      h('h3', {}, 'Details'), detailCard(list, details, () => {}),
+      h('div', { class: 'card details' }, h('div', { class: 'detail' }, h('label', { for: 'new-poster' }, 'Poster'), art)), error, btn)));
   name.focus();
 }
 

@@ -11,7 +11,8 @@ const LISTS = {
     statusType: 'select',
     write: { want: 'Want to', doing: 'In progress', done: 'Finished' },
     read: { 'Want to': 'want', 'In progress': 'doing', Finished: 'done' },
-    facets: ['Type', 'Phase'],
+    fields: [['Type', 'select'], ['Phase', 'select'], ['Saga', 'select'], ['Installment', 'select'], ['Year', 'number']],
+    facets: ['Type', 'Phase', 'Saga', 'Installment'],
     weights: { 'Storytelling & Themes': 3, 'Character Development': 2, 'Villain & Stakes': 2, 'Action & Visuals': 1.5, 'Emotional Resonance': 1, 'MCU Impact / Cohesion': 0.5 },
   },
   anime: {
@@ -20,6 +21,7 @@ const LISTS = {
     statusType: 'status',
     write: { want: 'Want to', doing: 'Currently Watching', done: 'Finished' },
     read: { 'Want to': 'want', Ongoing: 'doing', 'Currently Watching': 'doing', Finished: 'done' },
+    fields: [['Genre', 'multi_select'], ['Total Season', 'number', 'Seasons'], ['Return Date', 'date', 'Return date'], ['Synopsis', 'rich_text']],
     facets: ['Genre'],
     weights: { 'Emotional Impact': 2.6, Storytelling: 2.3, Character: 1.8, Animation: 1.6, Soundtrack: 1, 'Cultural Impact': 0.7 },
   },
@@ -29,6 +31,7 @@ const LISTS = {
     statusType: 'status',
     write: { want: 'Not started', doing: 'In progress', done: 'Done' },
     read: { 'Not started': 'want', 'In progress': 'doing', Done: 'done' },
+    fields: [['Console', 'select', 'Platform'], ['Genre', 'multi_select'], ['Series', 'select']],
     facets: ['Console', 'Genre', 'Series'],
     weights: { 'Overall Experience': 3, Gameplay: 2.5, 'Story/Online Experience': 2.5, Graphics: 1.5, 'Sound Track': 0.5 },
   },
@@ -110,11 +113,47 @@ export function readWeights(schema, fallback) {
   return { weights: fallback, fromNotion: false };
 }
 const text = (prop) => (prop?.title || []).map((t) => t.plain_text).join('').trim();
-const values = (prop) => {
-  if (prop?.type === 'select') return prop.select ? [prop.select.name] : [];
-  if (prop?.type === 'multi_select') return [...new Set(prop.multi_select.flatMap((o) => o.name.split(', ')))];
-  return [];
+// Some older anime genres are one long option such as "Action, Drama", so they are split when read.
+const READ = {
+  select: (p) => p.select?.name || '',
+  multi_select: (p) => [...new Set(p.multi_select.flatMap((o) => o.name.split(', ')))],
+  number: (p) => p.number ?? '',
+  date: (p) => p.date?.start?.slice(0, 10) || '',
+  rich_text: (p) => p.rich_text.map((t) => t.plain_text).join(''),
 };
+const readField = (page, [key, type]) => (page.properties[key]?.type === type ? READ[type](page.properties[key]) : type === 'multi_select' ? [] : '');
+
+const option = (v) => {
+  const name = String(v).trim();
+  if (!name || name.length > 100 || name.includes(',')) throw new HubError(400, 'Option names need 1 to 100 characters and no commas.');
+  return { name };
+};
+const WRITE = {
+  select: (v) => ({ select: v ? option(v) : null }),
+  multi_select: (v) => ({ multi_select: (Array.isArray(v) ? v.slice(0, 50) : []).map(option) }),
+  number: (v) => {
+    if (v !== '' && v != null && !Number.isFinite(Number(v))) throw new HubError(400, 'Enter a number.');
+    return { number: v === '' || v == null ? null : Number(v) };
+  },
+  date: (v) => {
+    if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new HubError(400, 'Enter a full date.');
+    return { date: v ? { start: v } : null };
+  },
+  rich_text: (v) => ({ rich_text: (String(v || '').slice(0, 10000).match(/[\s\S]{1,2000}/g) || []).map((content) => ({ text: { content } })) }),
+};
+const detailProps = (cfg, details = {}) => Object.fromEntries(cfg.fields.filter(([key]) => Object.hasOwn(details, key)).map(([key, type]) => [key, WRITE[type](details[key])]));
+const titleProp = (cfg, name) => ({ [cfg.name]: { title: [{ text: { content: name } }] } });
+function cleanName(name) {
+  const clean = String(name || '').trim().slice(0, 200);
+  if (!clean) throw new HubError(400, 'Enter a title.');
+  return clean;
+}
+function iconProp(poster) {
+  const image = String(poster || '').trim();
+  if (!image) return {};
+  if (!URL.canParse(image) || new URL(image).protocol !== 'https:' || image.length > 2000) throw new HubError(400, 'The poster link needs to start with https://');
+  return { icon: { type: 'external', external: { url: image } } };
+}
 const grade = (row) => Number.parseInt(row.properties.Rating?.select?.name, 10) || null;
 
 /* Posters are the page icons in Notion. Notion-hosted files get a fresh link on every read. */
@@ -126,9 +165,10 @@ function posterOf(icon) {
 function toItem(cfg, page, ratings) {
   const p = page.properties;
   const raw = p.Status?.select?.name || p.Status?.status?.name;
+  const details = Object.fromEntries(cfg.fields.map((f) => [f[0], readField(page, f)]));
   return {
-    id: page.id, name: text(p[cfg.name]), status: cfg.read[raw] || null, ratings, poster: posterOf(page.icon),
-    facets: Object.fromEntries(cfg.facets.map((f) => [f, values(p[f])])),
+    id: page.id, name: text(p[cfg.name]), status: cfg.read[raw] || null, ratings, poster: posterOf(page.icon), details,
+    facets: Object.fromEntries(cfg.facets.map((f) => [f, [details[f]].flat().filter(Boolean)])),
   };
 }
 
@@ -138,7 +178,7 @@ const schemas = (cfg) => Promise.all([notion(`/data_sources/${cfg.titles}`), not
 async function readList(cfg) {
   const [titleSchema, scoreSchema] = await schemas(cfg);
   const [titles, scores] = await Promise.all([
-    queryAll(cfg.titles, titleSchema, [cfg.name, 'Status', ...cfg.facets]),
+    queryAll(cfg.titles, titleSchema, [cfg.name, 'Status', ...cfg.fields.map((f) => f[0])]),
     queryAll(cfg.scores, scoreSchema, ['Category', 'Rating', cfg.link]),
   ]);
   const { weights, fromNotion } = readWeights(scoreSchema, cfg.weights);
@@ -156,7 +196,10 @@ async function readList(cfg) {
   return {
     weights, fromNotion,
     words: Object.fromEntries((scoreSchema.Rating?.select?.options || []).map((o) => o.name.split(' - ')).filter((o) => o[1])),
-    series: (titleSchema.Series?.select?.options || []).map((o) => o.name),
+    fields: cfg.fields.filter(([key, type]) => titleSchema[key]?.type === type).map(([key, type, label = key]) => ({
+      key, type, label,
+      options: (titleSchema[key][type].options || []).map((o) => o.name).filter((o) => !o.includes(',')).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })),
+    })),
     items: titles.map((t) => toItem(cfg, t, byTitle.get(t.id) || {})).filter((t) => t.name),
   };
 }
@@ -175,10 +218,11 @@ function checkStatus(cfg, status) {
   if (status != null && !Object.hasOwn(cfg.write, status)) throw new HubError(400, 'That status is not available.');
 }
 
-async function save(cfg, { id, status, ratings = {} }) {
+async function save(cfg, { id, status, ratings = {}, details, name, poster }) {
   if (!/^[0-9a-f-]{32,36}$/.test(id || '')) throw new HubError(400, 'That title could not be found.');
   checkStatus(cfg, status);
-  const page = await notion(`/pages/${id}`);
+  const patch = { ...iconProp(poster), properties: { ...statusProp(cfg, status), ...detailProps(cfg, details), ...(name == null ? {} : titleProp(cfg, cleanName(name))) } };
+  let page = await notion(`/pages/${id}`);
   if (page.parent?.data_source_id !== cfg.titles) throw new HubError(400, 'That title is not on this list.');
 
   if (Object.keys(ratings).length) {
@@ -198,26 +242,20 @@ async function save(cfg, { id, status, ratings = {} }) {
       else if (row.properties.Rating?.select?.name !== label) await notion(`/pages/${row.id}`, 'PATCH', { properties: { Rating: { select: { name: label } } } });
     }
   }
-  if (status) await notion(`/pages/${id}`, 'PATCH', { properties: statusProp(cfg, status) });
-  return { ok: true };
+  if (patch.icon || Object.keys(patch.properties).length) page = await notion(`/pages/${id}`, 'PATCH', patch);
+  const { ratings: _, ...item } = toItem(cfg, page, {});
+  return { item };
 }
 
-async function add(cfg, { name, status, series, poster }) {
-  const clean = String(name || '').trim().slice(0, 200);
-  if (!clean) throw new HubError(400, 'Enter a title.');
+async function add(cfg, { name, status, details, poster }) {
   checkStatus(cfg, status);
-  const image = String(poster || '').trim();
-  if (image && (!URL.canParse(image) || new URL(image).protocol !== 'https:' || image.length > 2000)) throw new HubError(400, 'The poster link needs to start with https://');
-  const [titleSchema, scoreSchema] = await schemas(cfg);
-  const known = (titleSchema.Series?.select?.options || []).some((o) => o.name === series);
+  const properties = { ...titleProp(cfg, cleanName(name)), ...statusProp(cfg, status || 'want'), ...detailProps(cfg, details) };
+  const icon = iconProp(poster);
+  const { properties: scoreSchema } = await notion(`/data_sources/${cfg.scores}`);
   const page = await notion('/pages', 'POST', {
     parent: { type: 'data_source_id', data_source_id: cfg.titles },
-    ...(image ? { icon: { type: 'external', external: { url: image } } } : {}),
-    properties: {
-      [cfg.name]: { title: [{ text: { content: clean } }] },
-      ...statusProp(cfg, status || 'want'),
-      ...(known ? { Series: { select: { name: series } } } : {}),
-    },
+    ...icon,
+    properties,
   });
   let complete = true;
   try {
